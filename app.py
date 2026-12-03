@@ -3,6 +3,7 @@ import json
 import time
 from datetime import datetime, timezone, timedelta
 from functools import wraps
+from groq import Groq
 
 import bcrypt
 from bson import ObjectId
@@ -108,7 +109,54 @@ def gemini_generate(contents, config):
 
     raise last_error
 
+# ===== Backup AI provider (Groq) =====
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
+
+def _gemini_text(system, messages, json_mode):
+    contents = [
+        types.Content(role="user" if m["role"] == "user" else "model",
+                      parts=[types.Part(text=m["text"])])
+        for m in messages
+    ]
+    config = types.GenerateContentConfig(
+        system_instruction=system,
+        response_mime_type="application/json" if json_mode else None,
+    )
+    return gemini_generate(contents, config).text
+
+
+def _groq_text(system, messages, json_mode):
+    chat = [{"role": "system", "content": system}] + [
+        {"role": "user" if m["role"] == "user" else "assistant", "content": m["text"]}
+        for m in messages
+    ]
+    extra = {"response_format": {"type": "json_object"}} if json_mode else {}
+    reply = groq_client.chat.completions.create(model=GROQ_MODEL, messages=chat,
+                                                temperature=0.6, **extra)
+    return reply.choices[0].message.content
+
+
+def ai_generate(system, messages, json_mode=False):
+    """
+    One entry point for all AI features.
+    Tries Gemini first; if it fails for ANY reason (location, busy, quota),
+    switches to Groq automatically.
+    messages = [{"role": "user" or "bot", "text": "..."}]
+    """
+    try:
+        text = _gemini_text(system, messages, json_mode)
+        if text:
+            return text
+        raise ValueError("Empty reply from Gemini")
+    except Exception as e:
+        if not groq_client:
+            raise
+        app.logger.warning("Gemini failed (%s), switching to Groq", e)
+        return _groq_text(system, messages, json_mode)
+    
 NOVA_INSTRUCTIONS = """
 You are Nova, the friendly AI study assistant inside Learnova, a study app for college students.
 - Explain things clearly and step by step, like a helpful senior student.
@@ -119,21 +167,26 @@ You are Nova, the friendly AI study assistant inside Learnova, a study app for c
 """
 
 
-def ask_gemini(messages, instructions=None):
-    """Send a conversation to Gemini and return the reply text."""
-    contents = [
-        types.Content(
-            role="user" if m["role"] == "user" else "model",
-            parts=[types.Part(text=m["text"])],
-        )
-        for m in messages
-    ]
-    response = gemini_generate(
-        contents,
-        types.GenerateContentConfig(system_instruction=instructions or NOVA_INSTRUCTIONS),
-    )
-    return response.text
+# def ask_gemini(messages, instructions=None):
+#     """Send a conversation to Gemini and return the reply text."""
+#     contents = [
+#         types.Content(
+#             role="user" if m["role"] == "user" else "model",
+#             parts=[types.Part(text=m["text"])],
+#         )
+#         for m in messages
+#     ]
+#     response = gemini_generate(
+#         contents,
+#         types.GenerateContentConfig(system_instruction=instructions or NOVA_INSTRUCTIONS),
+#     )
+#     return response.text
 # ----- Quiz generation -----
+
+def ask_gemini(messages, instructions=None):
+    """Nova chat (floating widget + chat page)."""
+    return ai_generate(instructions or NOVA_INSTRUCTIONS, messages)
+
 class QuizQuestion(BaseModel):
     question: str
     options: list[str]
@@ -154,23 +207,61 @@ Rules:
 """
 
 
+# def generate_quiz(mode, text, count, difficulty):
+#     """Ask Gemini for a quiz and return a cleaned list of questions."""
+#     if mode == "topic":
+#         prompt = f"Create {count} {difficulty}-level multiple-choice questions about: {text}"
+#     else:
+#         prompt = (f"Create {count} {difficulty}-level multiple-choice questions "
+#                   f"based ONLY on the following notes:\n\n{text}")
+
+#     response = gemini_generate(
+#         prompt,
+#         types.GenerateContentConfig(
+#             system_instruction=QUIZ_INSTRUCTIONS,
+#             response_mime_type="application/json",
+#             response_schema=list[QuizQuestion],
+#         ),
+#     )
+#     raw = json.loads(response.text)
+
+#     # Double-check every question; AI output can't be trusted blindly
+#     cleaned = []
+#     for q in raw if isinstance(raw, list) else []:
+#         if not isinstance(q, dict):
+#             continue
+#         question = q.get("question")
+#         options = q.get("options")
+#         answer = q.get("answer_index")
+#         if (isinstance(question, str) and question.strip()
+#                 and isinstance(options, list) and len(options) == 4
+#                 and all(isinstance(o, str) and o.strip() for o in options)
+#                 and isinstance(answer, int) and 0 <= answer <= 3):
+#             cleaned.append({
+#                 "question": question.strip(),
+#                 "options": [o.strip() for o in options],
+#                 "answer_index": answer,
+#                 "explanation": str(q.get("explanation", "")).strip(),
+#             })
+#     return cleaned[:count]
+
 def generate_quiz(mode, text, count, difficulty):
-    """Ask Gemini for a quiz and return a cleaned list of questions."""
+    """Ask the AI for a quiz and return a cleaned list of questions."""
     if mode == "topic":
         prompt = f"Create {count} {difficulty}-level multiple-choice questions about: {text}"
     else:
         prompt = (f"Create {count} {difficulty}-level multiple-choice questions "
                   f"based ONLY on the following notes:\n\n{text}")
 
-    response = gemini_generate(
-        prompt,
-        types.GenerateContentConfig(
-            system_instruction=QUIZ_INSTRUCTIONS,
-            response_mime_type="application/json",
-            response_schema=list[QuizQuestion],
-        ),
+    prompt += (
+        '\n\nReply with ONLY a JSON object in exactly this format: '
+        '{"questions": [{"question": "...", "options": ["...", "...", "...", "..."], '
+        '"answer_index": 0, "explanation": "..."}]}'
     )
-    raw = json.loads(response.text)
+
+    raw = json.loads(ai_generate(QUIZ_INSTRUCTIONS, [{"role": "user", "text": prompt}], json_mode=True))
+    if isinstance(raw, dict):
+        raw = raw.get("questions", [])
 
     # Double-check every question; AI output can't be trusted blindly
     cleaned = []
@@ -682,8 +773,8 @@ def api_summarize():
     config = types.GenerateContentConfig(response_mime_type="application/json")
 
     try:
-        response = gemini_generate(prompt, config)
-        data = json.loads(response.text)
+        data = json.loads(ai_generate("You are a helpful study assistant.",
+                                      [{"role": "user", "text": prompt}], json_mode=True))
     except Exception as e:
         app.logger.error("Summarizer error: %s", e)
         return jsonify(error="Nova is taking a short break. Please try again in a minute."), 503
