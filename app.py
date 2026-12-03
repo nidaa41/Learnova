@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import random
 from datetime import datetime, timezone, timedelta
 from functools import wraps
 from groq import Groq
@@ -193,20 +194,17 @@ class QuizQuestion(BaseModel):
     answer_index: int
     explanation: str
 
-
 QUIZ_INSTRUCTIONS = """
 You create multiple-choice quizzes for college students.
 Rules:
-- Every question has exactly 4 options and exactly ONE correct answer.
-- answer_index is the position of the correct option: 0, 1, 2 or 3.
-- Spread the correct answers across different positions (don't always use the same one).
-- Wrong options must be believable, not silly.
-- explanation: 1-2 short sentences saying why the correct answer is right.
+- Every question has exactly 4 different options and exactly ONE correct answer.
+- "answer" must be copied EXACTLY, word for word, from one of the 4 options.
+- Double-check that the answer is factually correct and that the explanation agrees with it.
+- Wrong options must be believable but clearly wrong.
+- explanation: 1-2 short sentences saying why the answer is right.
 - Plain text only: no Markdown, no "A)" or "1." labels inside the options.
 - Never repeat a question.
 """
-
-
 # def generate_quiz(mode, text, count, difficulty):
 #     """Ask Gemini for a quiz and return a cleaned list of questions."""
 #     if mode == "topic":
@@ -244,45 +242,86 @@ Rules:
 #                 "explanation": str(q.get("explanation", "")).strip(),
 #             })
 #     return cleaned[:count]
-
-def generate_quiz(mode, text, count, difficulty):
-    """Ask the AI for a quiz and return a cleaned list of questions."""
+def _request_questions(mode, text, n, difficulty, avoid):
+    """Ask the AI for n questions and return the raw list."""
     if mode == "topic":
-        prompt = f"Create {count} {difficulty}-level multiple-choice questions about: {text}"
+        prompt = f"Create {n} {difficulty}-level multiple-choice questions about: {text}"
     else:
-        prompt = (f"Create {count} {difficulty}-level multiple-choice questions "
+        prompt = (f"Create {n} {difficulty}-level multiple-choice questions "
                   f"based ONLY on the following notes:\n\n{text}")
+
+    if avoid:
+        prompt += "\n\nDo NOT repeat any of these questions:\n- " + "\n- ".join(avoid)
 
     prompt += (
         '\n\nReply with ONLY a JSON object in exactly this format: '
         '{"questions": [{"question": "...", "options": ["...", "...", "...", "..."], '
-        '"answer_index": 0, "explanation": "..."}]}'
+        '"answer": "the exact text of the correct option", "explanation": "..."}]}'
     )
 
     raw = json.loads(ai_generate(QUIZ_INSTRUCTIONS, [{"role": "user", "text": prompt}], json_mode=True))
     if isinstance(raw, dict):
         raw = raw.get("questions", [])
+    return raw if isinstance(raw, list) else []
 
-    # Double-check every question; AI output can't be trusted blindly
+
+def generate_quiz(mode, text, count, difficulty):
+    """Return exactly `count` checked questions (or as many as possible)."""
     cleaned = []
-    for q in raw if isinstance(raw, list) else []:
-        if not isinstance(q, dict):
-            continue
-        question = q.get("question")
-        options = q.get("options")
-        answer = q.get("answer_index")
-        if (isinstance(question, str) and question.strip()
-                and isinstance(options, list) and len(options) == 4
-                and all(isinstance(o, str) and o.strip() for o in options)
-                and isinstance(answer, int) and 0 <= answer <= 3):
+    seen = set()
+
+    for attempt in range(3):  # first try + up to 2 top-ups
+        need = count - len(cleaned)
+        if need <= 0:
+            break
+
+        try:
+            raw = _request_questions(mode, text, need + 2, difficulty,
+                                     [q["question"] for q in cleaned])
+        except Exception:
+            if cleaned:      # we already have some; return what we have
+                break
+            raise            # nothing at all: let the route show the error
+
+        for q in raw:
+            if not isinstance(q, dict):
+                continue
+            question = str(q.get("question", "")).strip()
+            options = q.get("options")
+            answer = str(q.get("answer", "")).strip()
+
+            # Basic shape: a question and 4 different, non-empty options
+            if not question or question.lower() in seen:
+                continue
+            if not isinstance(options, list) or len(options) != 4:
+                continue
+            options = [str(o).strip() for o in options]
+            if any(not o for o in options) or len({o.lower() for o in options}) != 4:
+                continue
+
+            # Find the correct option by its TEXT (not a position number)
+            match = [i for i, o in enumerate(options) if o.lower() == answer.lower()]
+            if len(match) != 1:
+                continue  # answer doesn't match an option, so skip this question
+            correct = match[0]
+
+            # Shuffle options so the answer isn't always in the same spot
+            order = list(range(4))
+            random.shuffle(order)
+            shuffled = [options[i] for i in order]
+
             cleaned.append({
-                "question": question.strip(),
-                "options": [o.strip() for o in options],
-                "answer_index": answer,
+                "question": question,
+                "options": shuffled,
+                "answer_index": order.index(correct),
                 "explanation": str(q.get("explanation", "")).strip(),
             })
-    return cleaned[:count]
+            seen.add(question.lower())
 
+            if len(cleaned) == count:
+                break
+
+    return cleaned[:count]
 
 # ----- Helper: protect pages that need login -----
 def login_required(view):
