@@ -1054,5 +1054,82 @@ def set_study_goal():
     users.update_one({"_id": ObjectId(session["user_id"])}, {"$set": {"goal_minutes": minutes}})
     return jsonify(goal=minutes)
 
+# ===== Profile photo (stored in MongoDB) =====
+def detect_image_type(header):
+    """Check the real file type from its first bytes, not the file name."""
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+@app.route("/profile/avatar", methods=["POST"])
+@login_required
+def upload_avatar():
+    file = request.files.get("avatar")
+    if not file or file.filename == "":
+        flash("Please choose an image first.", "avatar_error")
+        return redirect(url_for("profile"))
+
+    data = file.read()
+    if len(data) > AVATAR_MAX_BYTES:
+        flash("That image is too big. Please choose one under 2 MB.", "avatar_error")
+        return redirect(url_for("profile"))
+
+    ext = detect_image_type(data[:16])
+    if not ext:
+        flash("Please upload a PNG, JPG or WEBP image.", "avatar_error")
+        return redirect(url_for("profile"))
+
+    uid = session["user_id"]
+    avatars.update_one(
+        {"user_id": uid},
+        {"$set": {"data": data, "mime": AVATAR_MIME[ext], "updated_at": datetime.now(timezone.utc)}},
+        upsert=True,
+    )
+
+    version = int(time.time())  # new URL so browsers don't show the old photo
+    users.update_one({"_id": ObjectId(uid)}, {"$set": {"avatar_ext": ext, "avatar_v": version}})
+    session["avatar"] = version
+
+    flash("Your photo has been updated.", "avatar_success")
+    return redirect(url_for("profile"))
+
+
+@app.route("/profile/avatar/remove", methods=["POST"])
+@login_required
+def remove_avatar():
+    uid = session["user_id"]
+    avatars.delete_one({"user_id": uid})
+    users.update_one({"_id": ObjectId(uid)}, {"$unset": {"avatar_ext": "", "avatar_v": ""}})
+    session.pop("avatar", None)
+    flash("Your photo has been removed.", "avatar_success")
+    return redirect(url_for("profile"))
+
+
+@app.route("/my-avatar")
+@login_required
+def my_avatar():
+    doc = avatars.find_one({"user_id": session["user_id"]})
+    if not doc:
+        # Account says it has a photo but there isn't one, so reset it (initials show instead)
+        users.update_one({"_id": ObjectId(session["user_id"])},
+                         {"$unset": {"avatar_ext": "", "avatar_v": ""}})
+        session.pop("avatar", None)
+        return "", 404
+    return Response(doc["data"], mimetype=doc["mime"],
+                    headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.errorhandler(413)
+def file_too_large(e):
+    if request.path.startswith("/profile"):
+        flash("That image is too big. Please choose one under 2 MB.", "avatar_error")
+        return redirect(url_for("profile"))
+    return jsonify(error="That file is too big. The maximum is 10 MB."), 413
+
 if __name__ == "__main__":
     app.run(debug=True, use_reloader=False)
